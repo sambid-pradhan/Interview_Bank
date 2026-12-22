@@ -5,6 +5,7 @@
 - [Explain vector database indexing algorithms](#explain-vector-database-indexing-algorithms)
 - [What is reranking and when would you skip it?](#what-is-reranking-and-when-would-you-skip-it)
 - [How would you evaluate a RAG system?](#how-would-you-evaluate-a-rag-system)
+- [Explain chunking strategies and when to use each](#explain-chunking-strategies-and-when-to-use-each)
 
 ## How would you handle documents with tables, charts, and images in a RAG system?
 
@@ -730,3 +731,180 @@ Run the golden dataset whenever retrieval logic, chunking, embeddings, prompts, 
 > I would evaluate a RAG system across retrieval, generation, end-to-end quality, and operations. I would create a golden dataset with representative answerable and unanswerable questions, expected answers, and relevant source documents. Retrieval would be measured with Recall@K, Precision@K, MRR, and NDCG, while generation would be evaluated for faithfulness, relevance, correctness, completeness, and citation accuracy. I would use deterministic checks for structured facts, LLM judges calibrated against human review for open-ended answers, and production monitoring for latency, cost, freshness, and user outcomes. Finally, I would run these evaluations in CI/CD and use quality, latency, security, and cost gates before deploying changes.
 
 Likely follow-ups include the difference between faithfulness and correctness, how to create a golden dataset, how to validate an LLM judge, how to evaluate without ground truth, and how to distinguish retrieval failures from generation failures.
+
+## Explain chunking strategies and when to use each
+
+### Short Answer
+
+Chunking splits large documents into smaller units that can be embedded, indexed, and retrieved independently. The goal is to balance focused retrieval against enough context for the language model to answer correctly. I would start with structure-aware or recursive chunking, then add overlap, parent-child retrieval, semantic boundaries, or contextual enrichment when evaluation shows that the baseline loses important relationships.
+
+### Why Is Chunking Important?
+
+Embedding an entire long document can mix unrelated topics and dilute the signal for a specific query. Chunks that are too small may lose conditions, exceptions, or references; chunks that are too large may contain irrelevant content and consume more context tokens. Chunking affects retrieval accuracy, embedding quality, storage, latency, cost, and hallucination risk.
+
+```mermaid
+flowchart TD
+    A[Large document] --> B[Layout-aware parsing]
+    B --> C[Chunking strategy]
+    C --> D[Focused chunks]
+    D --> E[Embedding model]
+    E --> F[(Vector database)]
+    G[User query] --> H[Similarity or hybrid search]
+    F --> H
+    H --> I[Relevant context]
+    I --> J[LLM answer]
+```
+
+### Main Strategies
+
+| Strategy | How it splits | Good starting use case |
+| --- | --- | --- |
+| Fixed-size | Every N tokens or characters | Simple, homogeneous text and baselines |
+| Recursive | Paragraphs, newlines, sentences, words | General-purpose enterprise RAG |
+| Sentence-based | Complete sentence groups | FAQs, articles, short policies |
+| Sliding window | Overlapping fixed or natural chunks | Narratives and boundary-sensitive text |
+| Semantic | Topic changes detected from embedding similarity | Multi-topic reports and transcripts |
+| Structure-aware | Headings, sections, tables, captions, layout | Contracts, manuals, PDFs, Markdown |
+| Parent-child | Small retrieval chunks linked to larger context | Policies and conditional business rules |
+| Proposition-based | Atomic, self-contained facts | Precise fact retrieval |
+| Agentic | An LLM groups related content | Complex unstructured documents |
+| Late chunking | Encode a long context, then pool chunk spans | Cross-paragraph references |
+| Contextual chunking | Add document-level context before embedding | Ambiguous or repetitive chunks |
+
+### Fixed-Size and Recursive Chunking
+
+Fixed-size chunking is predictable and fast, but it can split a sentence or separate an eligibility condition from its benefit. For example, a chunk ending with “Employees become eligible after completing” is not useful without the next chunk’s “one year of service.”
+
+```python
+chunk_size = 500
+chunk_overlap = 0
+```
+
+Recursive chunking tries separators in a hierarchy, commonly paragraphs, newlines, sentences, words, and finally characters. It preserves natural boundaries where possible and is an inexpensive default:
+
+```python
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
+    encoding_name="cl100k_base",
+    chunk_size=512,
+    chunk_overlap=64,
+    separators=["\n\n", "\n", ". ", " ", ""],
+)
+
+chunks = splitter.split_text(document)
+```
+
+Recursive splitting still depends on document formatting and does not understand meaning. I would use it as the baseline for general-purpose RAG, then compare it with more specialized approaches.
+
+### Sliding-Window Chunking
+
+Sliding-window chunking overlaps neighboring chunks so information near a boundary appears in both. With a chunk size of 500 tokens and 100-token overlap, the ranges are approximately `1–500`, `401–900`, and `801–1300`.
+
+Overlap reduces fragmented evidence but increases vector count, embedding cost, duplicate retrievals, and context redundancy. A reasonable starting point is 10–20% overlap, but well-structured sections may need none.
+
+### Semantic Chunking
+
+Semantic chunking splits where the topic changes rather than at a fixed length:
+
+1. Split the document into sentences or small windows.
+2. Generate embeddings for adjacent segments.
+3. Calculate semantic distance between neighbors.
+4. Mark large distances as candidate boundaries.
+5. Group related segments while enforcing minimum and maximum sizes.
+
+For example, several machine-learning sentences should remain together, while a transition to Kubernetes should create a new chunk. It can improve coherence for multi-topic documents, but adds ingestion embedding work and requires threshold calibration. It does not automatically outperform recursive chunking.
+
+### Structure-Aware Chunking
+
+Structure-aware chunking uses titles, headings, paragraphs, lists, tables, captions, code blocks, clauses, and page layout. Include the hierarchy in the embedding text:
+
+```json
+{
+  "document_id": "employee_handbook",
+  "chunk_id": "chunk_003",
+  "heading": "Resignation Policy",
+  "subheading": "Probation",
+  "page_number": 15,
+  "embedding_text": "Employee Handbook > Resignation Policy > Probation\nEmployees must serve 15 days' notice."
+}
+```
+
+For large sections, combine structure-aware parsing with recursive splitting. Preserve table headers, repeat headers across row groups, keep image captions with visual descriptions, split contracts by clauses, and split source code by functions or classes.
+
+### Parent-Child Chunking
+
+Parent-child chunking separates retrieval precision from generation context. Embed small child chunks, link them to a larger parent section, retrieve the children, and then fetch the parent before generating:
+
+```mermaid
+flowchart TD
+    A[Parent section - 2000 tokens] --> B[Child - annual leave]
+    A --> C[Child - sick leave]
+    A --> D[Child - carry-forward rule]
+    B --> E[(Vector index)]
+    C --> E
+    D --> E
+    F[Query] --> E
+    E --> G[Matching child IDs]
+    G --> H[Fetch deduplicated parents]
+    H --> I[LLM with broader context]
+```
+
+This is useful for contracts, insurance policies, compliance documents, and technical manuals where a precise sentence may depend on nearby exceptions. The trade-offs are extra storage, retrieval complexity, and potentially more context tokens.
+
+### Proposition, Agentic, Late, and Contextual Chunking
+
+- **Proposition-based:** Convert text into atomic, self-contained facts. It is precise for factual questions but can be expensive and may lose qualifications or relationships.
+- **Agentic:** Ask an LLM to group related statements, create summaries, or maintain topic chunks. It can handle unstructured content but is costly, less deterministic, and needs validation.
+- **Late chunking:** Encode a long document with a long-context embedding model first, then pool token embeddings for chunk spans. This preserves cross-paragraph context but requires a suitable model and more ingestion compute.
+- **Contextual chunking:** Add a short, document-supported description to each chunk before embedding, such as the report, date, section, and entity it belongs to. Keep the original chunk separately as authoritative evidence.
+
+The distinction is:
+
+| Technique | Main question |
+| --- | --- |
+| Semantic chunking | Where should I split? |
+| Contextual chunking | What context does this chunk need? |
+| Late chunking | How can the embedding retain surrounding context? |
+| Parent-child chunking | How can I retrieve precisely but generate with enough context? |
+
+### Choosing Chunk Size
+
+There is no universal optimal size. Start with the document type, query complexity, embedding model, context budget, and latency requirements. Illustrative starting points are:
+
+| Document | Starting size | Overlap | Strategy |
+| --- | ---: | ---: | --- |
+| FAQs | 64–256 tokens | 0% | Question-answer pairs |
+| General enterprise text | 512–1024 | 10–15% | Structure-aware + recursive |
+| Legal or insurance policies | 256–512 | 10–20% | Clause-based + parent-child |
+| Research papers | 512–1024 | 10–20% | Structure-aware + semantic |
+| Meeting transcripts | 256–512 | 15–20% | Speaker-aware + semantic |
+| Source code | Variable | Minimal | Function or AST-based |
+| Tables | Variable | Repeat headers | Structure-aware row groups |
+
+Small chunks improve semantic focus and retrieval granularity but increase vector count and can lose context. Large chunks preserve context but may add noise and consume more LLM tokens.
+
+### How to Evaluate Chunking Strategies
+
+Use a golden dataset and compare strategies under a consistent retrieved-token budget. Measure Recall@K, Precision@K, MRR, NDCG, context recall, answer faithfulness, correctness, completeness, ingestion time, embedding cost, vector count, index size, retrieval latency, end-to-end latency, and cost per query. Label source passages or evidence spans in the original documents so different chunk boundaries can be compared fairly.
+
+### Recommended Production Approach
+
+For a heterogeneous enterprise knowledge base, I would:
+
+1. Parse layout and identify headings, sections, tables, images, and code.
+2. Apply content-specific structure-aware chunking.
+3. Start with approximately 512-token text chunks and 10–15% overlap.
+4. Use recursive splitting inside oversized sections.
+5. Preserve hierarchy, page information, source IDs, and access metadata.
+6. Add parent-child retrieval for policies and conditional rules.
+7. Add contextual enrichment when chunks are ambiguous in isolation.
+8. Build both vector and keyword indexes where useful.
+9. Version chunking configuration and reindex reproducibly.
+10. Introduce semantic, agentic, or late chunking only when evaluation shows a meaningful improvement.
+
+### Interview Perspective
+
+> Chunking splits large documents into meaningful units for embedding and retrieval. Fixed-size splitting is simple but can break semantic boundaries, while recursive splitting preserves paragraphs and sentences and is a strong general-purpose baseline. Semantic chunking detects topic changes, structure-aware chunking uses headings and layout, and parent-child chunking embeds small pieces for precise retrieval but fetches a larger parent for generation. For ambiguous references, contextual or late chunking can preserve document-level meaning. I would start around 512 tokens with 10–15% overlap, then benchmark alternatives using retrieval quality, answer correctness, latency, storage, and cost. The right strategy depends on the document type and measured performance rather than a universal chunk size.
+
+Likely follow-ups include how to choose chunk size and overlap, how semantic breakpoints are detected, how parent-child retrieval works, how to handle tables spanning pages, and how to update documents without re-embedding everything.
